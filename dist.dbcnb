@@ -1,0 +1,3489 @@
+cells:
+  - kind: 1
+    languageId: markdown
+    value: >-
+      ## Run Greenplum In Docker
+
+
+      Use the same image we used in this workspace:
+
+
+      ```powershell
+
+      docker run -d -t --name greenplum -p 5433:5432
+      projectairws/greenplum:latest
+
+      ```
+
+
+      ```
+
+
+      Before running the notebook demos, load the demo schema and data:
+
+
+      ```powershell
+
+      docker cp .\setup_dist.sql greenplum:/tmp/setup_dist.sql
+
+      docker exec -u gpadmin greenplum bash -c "psql -h 127.0.0.1 -p 5432 -d
+      gpadmin -f /tmp/setup_dist.sql"
+
+      ```
+
+      ** Or use PostgreSQL extension and run the script from there **
+
+
+      Use these connection settings in VS Code / DBCode:
+
+
+      - Host: `localhost`
+
+      - Port: `5433`
+
+      - Database: `gpadmin`
+
+      - User: `gpadmin`
+
+      - Password: leave blank
+
+
+      Quick checks:
+
+
+      ```sql
+
+      select version();
+
+      ```
+
+
+      ```sql
+
+      select count(*) from orders;
+
+      ```
+
+
+
+      ** If VS Code cannot connect from the host, switch Greenplum host auth to
+      `trust`: **
+
+
+      ```powershell
+
+      docker exec -u gpadmin greenplum bash -c "sed -i 's/0.0.0.0\/0
+      md5/0.0.0.0\/0 trust/' /gpdata/master/gpseg-1/pg_hba.conf"
+
+      docker exec -u gpadmin greenplum bash -c "psql -h 127.0.0.1 -p 5432 -d
+      gpadmin -c 'select pg_reload_conf();'"
+    metadata: {}
+  - kind: 1
+    languageId: markdown
+    value: >
+      # What is MPP? What is Greenplum?
+
+
+      ## Massively Parallel Processing (MPP)
+
+
+      A regular (single-node) database runs every query on one machine. As data
+      grows, that one machine becomes the bottleneck.
+
+
+      **MPP** splits the data across many machines (or processes) called
+      **segments**, each holding its own slice of the data and its own CPU and
+      memory. When a query runs, all segments work on their slice **in
+      parallel** and return partial results to a central node that assembles the
+      final answer.
+
+
+      ```
+               ┌─────────────────────────┐
+               │        CLIENT           │
+               └────────────┬────────────┘
+                            │  SQL query
+               ┌────────────▼────────────┐
+               │      COORDINATOR        │  ← one node: parses SQL, builds plan,
+               │   (a.k.a. "master")     │    dispatches work, assembles results
+               └──┬──────────┬───────────┘
+                  │          │
+         ┌────────▼──┐ ┌─────▼─────┐
+         │ Segment 0 │ │ Segment 1 │   ← each holds 1/N of the data,
+         │  (gpseg0) │ │ (gpseg1)  │     runs its slice in parallel
+         └───────────┘ └───────────┘
+      ```
+
+
+      ---
+
+
+      ## Greenplum
+
+
+      **Greenplum** is an open-source MPP database built on top of PostgreSQL.
+      It adds:
+
+      - A **coordinator** process that manages planning and dispatch
+
+      - Multiple **segment** processes that store and execute data in parallel
+
+      - **Motion operators** in query plans to move rows between segments when
+      needed
+
+      - Native `DISTRIBUTED BY` clause to control how rows are spread across
+      segments
+
+
+      Each segment is a complete PostgreSQL instance — you can `psql` into one
+      directly. Greenplum adds the coordination layer on top.
+
+
+      ---
+
+
+      ## The Coordinator
+
+
+      - The **single entry point** for every client connection and SQL
+      statement.
+
+      - Parses the query, runs the optimizer (GPORCA or the legacy planner), and
+      generates a **query plan**.
+
+      - Splits the plan into **slices** and dispatches each slice to the
+      segments.
+
+      - **Does not store user data itself** — it only holds system catalog
+      tables (schema, statistics, etc.).
+
+      - Collects partial results from all segments and sends the final result to
+      the client.
+
+
+      > Think of the coordinator as a **conductor**: it tells every musician
+      (segment) what to play and when, but it does not play an instrument
+      itself.
+
+
+      ---
+
+
+      ## Segments
+
+
+      - Each segment is a **full PostgreSQL instance** running on the same or a
+      different host.
+
+      - It stores a **horizontal slice** of every table — rows are divided by a
+      hash of the **distribution key**.
+
+      - Segments execute their slice of the plan **independently and in
+      parallel**.
+
+      - Segments communicate with each other (and with the coordinator) through
+      **Motion operators** when rows need to move for a join or aggregation.
+
+
+      In this cluster:
+
+
+      | Node | Role | Port |
+
+      |------|------|------|
+
+      | localhost | Coordinator | 5432 (5433 from host) |
+
+      | localhost | Segment 0 (gpseg0) | 40000 |
+
+      | localhost | Segment 1 (gpseg1) | 40001 |
+
+
+      Both segments run on the same physical host here (single-node Docker
+      setup). In production each segment would be on a separate machine with its
+      own disk, CPU, and memory.
+
+
+      ---
+
+
+      ## Why Does Distribution Matter?
+
+
+      Because each segment works on its own rows independently, the
+      **distribution key** decides which rows live on which segment.
+
+
+      - A **good key** (high cardinality, evenly spread values) → all segments
+      do equal work → full parallelism.
+
+      - A **bad key** (low cardinality or skewed values) → rows pile onto one
+      segment → that segment becomes a bottleneck while the others sit idle.
+
+
+      The rest of this notebook demonstrates exactly this, with live `EXPLAIN`
+      plans run against the Greenplum cluster above.
+    metadata: {}
+  - kind: 1
+    languageId: markdown
+    value: "# Greenplum: DISTRIBUTED BY — Motions, Joins & Data Skew\r
+
+      \r
+
+      ## Schema Design & Distribution Key Choice\r
+
+      \r
+
+      | Table | Rows | DISTRIBUTED BY | Reason |\r
+
+      |-------|------|----------------|--------|\r
+
+      | `orders` | 1 000 | `order_id` | High cardinality; used in the hottest
+      JOIN |\r
+
+      | `order_items` | 5 000 | `order_id` | **Same key** as `orders` →
+      co-located join |\r
+
+      | `customers` | 2 000 | `customer_id` | **Different key** → demonstrates
+      Redistribute Motion |\r
+
+      | `products` | 5 | `product_id` | Tiny table → demonstrates Broadcast
+      Motion |\r
+
+      | `status_lookup` | 3 | `status` | Tiny lookup → always Broadcast |\r
+
+      | `orders_skewed` | 10 000 | `status` | Low-cardinality key (3 values) →
+      demonstrates skew |\r
+
+      \r
+
+      The cluster has **2 primary segments** (gpseg0, gpseg1).\r
+
+      Every row is placed on a segment using: `segment = hash(dist_key) %
+      num_segments`"
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: |-
+      -- Verify distribution keys from Greenplum's catalog
+      SELECT relname                              AS table_name,
+             pg_get_table_distributedby(c.oid)   AS distributed_by
+      FROM   pg_class c
+      WHERE  relname IN ('orders','order_items','customers',
+                         'products','status_lookup','orders_skewed')
+        AND  relkind = 'r'
+      ORDER BY relname;
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 168
+                - colId: "1"
+                  width: 260
+            columnOrder:
+              orderedColIds:
+                - "0"
+                - "1"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: 6
+                columns:
+                  - name: table_name
+                    baseType: string
+                  - name: distributed_by
+                    baseType: string
+                sql: |-
+                  -- Verify distribution keys from Greenplum's catalog
+                  SELECT relname                              AS table_name,
+                         pg_get_table_distributedby(c.oid)   AS distributed_by
+                  FROM   pg_class c
+                  WHERE  relname IN ('orders','order_items','customers',
+                                     'products','status_lookup','orders_skewed')
+                    AND  relkind = 'r'
+                  ORDER BY relname;
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 168
+                - colId: "1"
+                  width: 260
+            columnOrder:
+              orderedColIds:
+                - "0"
+                - "1"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: 6
+                columns:
+                  - name: table_name
+                    baseType: string
+                  - name: distributed_by
+                    baseType: string
+                sql: |-
+                  -- Verify distribution keys from Greenplum's catalog
+                  SELECT relname                              AS table_name,
+                         pg_get_table_distributedby(c.oid)   AS distributed_by
+                  FROM   pg_class c
+                  WHERE  relname IN ('orders','order_items','customers',
+                                     'products','status_lookup','orders_skewed')
+                    AND  relkind = 'r'
+                  ORDER BY relname;
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 1
+    languageId: markdown
+    value: >-
+      ## Motion Types
+
+
+      Greenplum adds **Motion operators** to query plans whenever rows need to
+      move between segments or from segments to the master.
+
+
+      | Motion | When | Plan label |
+
+      |--------|------|------------|
+
+      | **Gather Motion** | Segments → Master (always at the top) | `Gather
+      Motion N:1` |
+
+      | **No Motion** | Both tables share the same dist key → join is local |
+      *(absent from plan)* |
+
+      | **Broadcast Motion** | One table is tiny → copy ALL its rows to every
+      segment | `Broadcast Motion N:N` |
+
+      | **Redistribute Motion** | Two large tables join on a non-dist key →
+      repartition one by the join key | `Redistribute Motion N:N` |
+
+
+      The three EXPLAIN cells below show each type.
+    metadata: {}
+  - kind: 1
+    languageId: markdown
+    value: >
+      ## EXPLAIN vs EXPLAIN ANALYZE
+
+
+      All demo cells below use one of two forms:
+
+
+      | Command | What it does | Executes query? |
+
+      |---------|-------------|----------------|
+
+      | `EXPLAIN` | Shows the **estimated** plan: row estimates, cost units,
+      motion types. No data moves. | **No** |
+
+      | `EXPLAIN ANALYZE` | **Runs** the query, then shows the plan annotated
+      with **actual** row counts, actual loops, and wall-clock time per node. |
+      **Yes** |
+
+
+      ### Reading the output
+
+
+      ```
+
+      Gather Motion 2:1  (slice1; segments: 2)           ← motion node
+        ->  Hash Join  (cost=18.50..43.50 rows=1000 ...)  ← estimated
+              ->  Seq Scan on orders  (actual rows=500 ...)← actual (ANALYZE only)
+      ```
+
+
+      - **`cost=X..Y`** — planner's estimate: X = startup cost, Y = total cost
+      (arbitrary units).
+
+      - **`rows=N`** — planner's estimate of output rows. Compare to `actual
+      rows=` to spot bad estimates.
+
+      - **`actual rows=`** / **`actual time=`** — only present with `EXPLAIN
+      ANALYZE`.
+
+      - **`Motions: N×`** — how many inter-segment moves happened (only in
+      `EXPLAIN ANALYZE`).
+
+
+      > Use `EXPLAIN` when you just want to inspect the plan without touching
+      data.  
+
+      > Use `EXPLAIN ANALYZE` when you want to compare estimates vs reality or
+      measure execution time.
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: "-- EXPLAIN  → plan only, query does NOT run, no actual row counts\r
+
+      EXPLAIN\r
+
+      SELECT o.order_id, o.total\r
+
+      FROM   orders o\r
+
+      JOIN   order_items oi ON o.order_id = oi.order_id\r
+
+      WHERE  o.total > 100;\r\n"
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 644
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: "-- EXPLAIN  → plan only, query does NOT run, no actual row counts\r
+
+                  EXPLAIN\r
+
+                  SELECT o.order_id, o.total\r
+
+                  FROM   orders o\r
+
+                  JOIN   order_items oi ON o.order_id = oi.order_id\r
+
+                  WHERE  o.total > 100;"
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: >
+      
+      -- EXPLAIN ANALYZE → runs the query, adds "actual rows" and timing to
+      every node
+
+      -- Notice:
+
+      --   • "rows=" is the planner estimate; "actual rows=" is the real count
+
+      --   • "actual time=X..Y ms" shows time spent in each node
+
+      --   • If estimate ≠ actual by a large factor → stale statistics (run
+      ANALYZE)
+
+      EXPLAIN ANALYZE
+
+      SELECT o.order_id, o.total
+
+      FROM   orders o
+
+      JOIN   order_items oi ON o.order_id = oi.order_id
+
+      WHERE  o.total > 100;
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 4
+                    rowPinned: null
+                  endRow:
+                    rowIndex: 4
+                    rowPinned: null
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 644
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+            focusedCell:
+              colId: "0"
+              rowIndex: 4
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 4
+                    rowPinned: null
+                  endRow:
+                    rowIndex: 4
+                    rowPinned: null
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: >-
+                  -- EXPLAIN  → plan only, query does NOT run, no actual row
+                  counts
+
+                  EXPLAIN
+
+                  SELECT o.order_id, o.total
+
+                  FROM   orders o
+
+                  JOIN   order_items oi ON o.order_id = oi.order_id
+
+                  WHERE  o.total > 100;
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 36
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+                - "8"
+                - "9"
+                - "10"
+                - "11"
+                - "12"
+                - "13"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: >-
+                  -- EXPLAIN ANALYZE → runs the query, adds "actual rows" and
+                  timing to every node
+
+                  -- Notice:
+
+                  --   • "rows=" is the planner estimate; "actual rows=" is the
+                  real count
+
+                  --   • "actual time=X..Y ms" shows time spent in each node
+
+                  --   • If estimate ≠ actual by a large factor → stale
+                  statistics (run ANALYZE)
+
+                  EXPLAIN ANALYZE
+
+                  SELECT o.order_id, o.total
+
+                  FROM   orders o
+
+                  JOIN   order_items oi ON o.order_id = oi.order_id
+
+                  WHERE  o.total > 100;
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 991
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+                - "8"
+                - "9"
+                - "10"
+                - "11"
+                - "12"
+                - "13"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: >-
+                  -- EXPLAIN ANALYZE → runs the query, adds "actual rows" and
+                  timing to every node
+
+                  -- Notice:
+
+                  --   • "rows=" is the planner estimate; "actual rows=" is the
+                  real count
+
+                  --   • "actual time=X..Y ms" shows time spent in each node
+
+                  --   • If estimate ≠ actual by a large factor → stale
+                  statistics (run ANALYZE)
+
+                  EXPLAIN ANALYZE
+
+                  SELECT o.order_id, o.total
+
+                  FROM   orders o
+
+                  JOIN   order_items oi ON o.order_id = oi.order_id
+
+                  WHERE  o.total > 100;
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 1
+    languageId: markdown
+    value: >
+      ## Seq Scan vs Index Scan
+
+
+      When a segment needs to read rows from a table, the plan shows **how** it
+      reads them.
+
+
+      | Scan type | What it does | When the planner picks it |
+
+      |-----------|-------------|--------------------------|
+
+      | **Seq Scan** | Reads every block of the table from start to finish, one
+      page at a time. | Table is small, OR the query returns a large fraction of
+      rows, OR no suitable index exists |
+
+      | **Index Scan** | Follows a B-tree (or other) index to jump directly to
+      matching rows, then fetches each row from the heap. | Highly selective
+      filter (`WHERE id = 500`) and the index covers the column |
+
+      | **Bitmap Index Scan** | Reads the index to build a bitmap of matching
+      heap pages, then fetches only those pages in one pass. | Moderately
+      selective filter that matches many rows — cheaper than many random Index
+      Scans |
+
+
+      ### Key insight for MPP / Greenplum
+
+
+      In Greenplum, each **segment** runs its own scan independently. If an
+      index exists on a segment and the filter is selective, Greenplum will use
+      it — but only if the planner believes the index is cheaper **per
+      segment**.
+
+
+      Because each segment holds `1/N` of the rows, a filter that selects 5% of
+      the full table actually selects 5% of the rows **on that segment**. Index
+      Scans become attractive at the segment level for the same selectivity
+      thresholds as in single-node PostgreSQL.
+
+
+      ### When Seq Scan is actually faster
+
+
+      - **Small tables** — scanning a few pages is faster than index overhead.
+
+      - **Low selectivity** — returning >5–10% of rows means random heap fetches
+      (Index Scan) cost more than a straight sequential read.
+
+      - **After redistribution / broadcast** — the "table" in the plan may be a
+      temporary in-memory batch of rows with no index at all.
+
+
+      > Run `EXPLAIN ANALYZE` and compare `actual rows=` to `rows=`. If the
+      estimate is far off, a Seq Scan may have been chosen when an Index Scan
+      would have been better — fix it with `ANALYZE` or `CREATE INDEX`.
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: |
+      -- STEP 1: Seq Scan — no index on total, filter returns ~80% of rows
+      -- The planner reads every page and discards non-matching rows.
+      -- Look for: "Seq Scan on orders" with no index mention.
+      EXPLAIN ANALYZE
+      SELECT order_id, total
+      FROM   orders
+      WHERE  total > 50;
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 975
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+                - "8"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: >-
+                  -- Step 1: Force a Seq Scan — no index, return many rows
+
+                  -- With no index on total, the planner has no choice but to
+                  scan every row.
+
+                  -- Even if we filter, it reads all pages and discards
+                  non-matching rows.
+
+                  EXPLAIN ANALYZE
+
+                  SELECT order_id, total
+
+                  FROM   orders
+
+                  WHERE  total > 50;   -- ~80% of rows → planner prefers Seq
+                  Scan anyway
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 975
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+                - "8"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            scroll:
+              top: 10.399999618530273
+              left: 0
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: >-
+                  -- STEP 1: Seq Scan — no index on total, filter returns ~80%
+                  of rows
+
+                  -- The planner reads every page and discards non-matching
+                  rows.
+
+                  -- Look for: "Seq Scan on orders" with no index mention.
+
+                  EXPLAIN ANALYZE
+
+                  SELECT order_id, total
+
+                  FROM   orders
+
+                  WHERE  total > 50;
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: |
+      -- STEP 2: Create an index on order_id
+      -- DROP first so the cell is safe to re-run.
+      DROP INDEX IF EXISTS idx_orders_order_id;
+      CREATE INDEX idx_orders_order_id ON orders(order_id);
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 229
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns: []
+                sql: |-
+                  -- STEP 2: Create an index on order_id
+                  -- DROP first so the cell is safe to re-run.
+                  DROP INDEX IF EXISTS idx_orders_order_id;
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 36
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns: []
+                sql: CREATE INDEX idx_orders_order_id ON orders(order_id);
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: |
+      -- STEP 3: Highly selective point lookup → Index Scan
+      -- order_id = 500 matches exactly 1 row out of 1 000 (0.1% selectivity).
+      -- The planner should now use the index instead of a full table scan.
+      -- Look for: "Index Scan using idx_orders_order_id"
+      EXPLAIN ANALYZE
+      SELECT order_id, total, status
+      FROM   orders
+      WHERE  order_id = 500;
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 1006
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+                - "8"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: >-
+                  -- STEP 3: Highly selective point lookup → Index Scan
+
+                  -- order_id = 500 matches exactly 1 row out of 1 000 (0.1%
+                  selectivity).
+
+                  -- The planner should now use the index instead of a full
+                  table scan.
+
+                  -- Look for: "Index Scan using idx_orders_order_id"
+
+                  EXPLAIN ANALYZE
+
+                  SELECT order_id, total, status
+
+                  FROM   orders
+
+                  WHERE  order_id = 500;
+                refreshable: true
+                table: orders
+                schema: public
+                editable:
+                  insert: true
+                  update: true
+                  delete: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: >
+      -- STEP 4: Low selectivity with the same index → planner reverts to Seq
+      Scan
+
+      -- order_id < 500 matches ~50% of rows.
+
+      -- Random heap fetches for that many rows cost more than a straight seq
+      read,
+
+      -- so the planner ignores the index even though it exists.
+
+      -- Look for: "Seq Scan on orders" despite the index being present.
+
+      EXPLAIN ANALYZE
+
+      SELECT order_id, total
+
+      FROM   orders
+
+      WHERE  order_id < 500;
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 1037
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+                - "8"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: >-
+                  -- STEP 4: Low selectivity with the same index → planner
+                  reverts to Seq Scan
+
+                  -- order_id < 500 matches ~50% of rows.
+
+                  -- Random heap fetches for that many rows cost more than a
+                  straight seq read,
+
+                  -- so the planner ignores the index even though it exists.
+
+                  -- Look for: "Seq Scan on orders" despite the index being
+                  present.
+
+                  EXPLAIN ANALYZE
+
+                  SELECT order_id, total
+
+                  FROM   orders
+
+                  WHERE  order_id < 500;
+                refreshable: true
+                table: orders
+                schema: public
+                editable:
+                  insert: true
+                  update: true
+                  delete: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: >-
+      -- MOTION 1: Gather Motion only — co-located join
+
+      -- orders  DISTRIBUTED BY (order_id)
+
+      -- order_items DISTRIBUTED BY (order_id)  ← same key!
+
+      -- Result: Hash Join happens locally on each segment.
+
+      --         Only a Gather Motion at the very top sends results to master.
+
+      --         Look for: NO Redistribute or Broadcast between the two Seq
+      Scans.
+
+      EXPLAIN
+
+      SELECT o.order_id, o.total, COUNT(oi.item_id) AS items
+
+      FROM   orders o
+
+      JOIN   order_items oi ON o.order_id = oi.order_id
+
+      GROUP BY o.order_id, o.total;
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 644
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+                - "8"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: >-
+                  -- MOTION 1: Gather Motion only — co-located join
+
+                  -- orders  DISTRIBUTED BY (order_id)
+
+                  -- order_items DISTRIBUTED BY (order_id)  ← same key!
+
+                  -- Result: Hash Join happens locally on each segment.
+
+                  --         Only a Gather Motion at the very top sends results
+                  to master.
+
+                  --         Look for: NO Redistribute or Broadcast between the
+                  two Seq Scans.
+
+                  EXPLAIN
+
+                  SELECT o.order_id, o.total, COUNT(oi.item_id) AS items
+
+                  FROM   orders o
+
+                  JOIN   order_items oi ON o.order_id = oi.order_id
+
+                  GROUP BY o.order_id, o.total;
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: >-
+      -- MOTION 2: Broadcast Motion
+
+      -- orders        DISTRIBUTED BY (order_id)  — 1 000 rows
+
+      -- status_lookup DISTRIBUTED BY (status)    —     3 rows  ← tiny!
+
+      --
+
+      -- NOTE: The FIRST line of every Greenplum plan is ALWAYS "Gather Motion
+      2:1"
+
+      --       (that is always the final step: segments → master). Look DEEPER:
+
+      --
+
+      -- Expected plan shape:
+
+      --   Gather Motion 2:1                   ← every plan starts with this
+
+      --     -> Hash Join
+
+      --          -> Seq Scan on orders
+
+      --          -> Hash
+
+      --               -> Broadcast Motion 2:2    ← ✓ THIS is the key line
+      (~line 6)
+
+      --                    -> Seq Scan on status_lookup
+
+      --
+
+      -- status_lookup has 3 rows → broadcasting 3×2=6 movements is far cheaper
+
+      -- than redistributing 1 000 orders rows.
+
+      EXPLAIN
+
+      SELECT o.order_id, o.total, sl.label
+
+      FROM   orders o
+
+      JOIN   status_lookup sl ON o.status = sl.status;
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 667
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: >-
+                  -- MOTION 2: Broadcast Motion
+
+                  -- orders        DISTRIBUTED BY (order_id)  — 1 000 rows
+
+                  -- status_lookup DISTRIBUTED BY (status)    —     3 rows  ←
+                  tiny!
+
+                  -- Result: GPORCA broadcasts status_lookup to every segment (3
+                  rows × 2 segs).
+
+                  --         Much cheaper than redistributing 1 000 orders rows.
+
+                  --         Look for: "Broadcast Motion 2:2" on the
+                  status_lookup side.
+
+                  EXPLAIN
+
+                  SELECT o.order_id, o.total, sl.label
+
+                  FROM   orders o
+
+                  JOIN   status_lookup sl ON o.status = sl.status;
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: >-
+      -- MOTION 3: Redistribute Motion
+
+      -- orders    DISTRIBUTED BY (order_id)    — join key is customer_id (NOT
+      dist key)
+
+      -- customers DISTRIBUTED BY (customer_id) — join key is customer_id (IS
+      dist key)
+
+      --
+
+      -- NOTE: Same first line as always. The Redistribute Motion is deeper:
+
+      --
+
+      -- Expected plan shape:
+
+      --   Gather Motion 2:1                       ← every plan starts with this
+
+      --     -> Hash Join
+
+      --          -> Seq Scan on customers          ← stays put (dist by join
+      key)
+
+      --          -> Hash
+
+      --               -> Redistribute Motion 2:2  ← ✓ THIS is the key line
+      (~line 6)
+
+      --                    Hash Key: orders.customer_id
+
+      --                    -> Seq Scan on orders   ← orders rows move to match
+      customers
+
+      --
+
+      -- customers is already distributed by customer_id (= join key) so it
+      stays.
+
+      -- orders is distributed by order_id (wrong key) so its rows are
+      reshuffled.
+
+      EXPLAIN
+
+      SELECT o.order_id, o.total, c.name, c.city
+
+      FROM   orders o
+
+      JOIN   customers c ON o.customer_id = c.customer_id;
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 706
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+                - "8"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: >-
+                  -- MOTION 3: Redistribute Motion
+
+                  -- orders    DISTRIBUTED BY (order_id)    — join key:
+                  customer_id (not dist key!)
+
+                  -- customers DISTRIBUTED BY (customer_id) — join key:
+                  customer_id  (IS dist key)
+
+                  -- Result: GPORCA keeps customers in place and redistributes
+                  orders
+
+                  --         by customer_id so matching rows land on the same
+                  segment.
+
+                  --         Look for: "Redistribute Motion 2:2" on the orders
+                  side.
+
+                  EXPLAIN
+
+                  SELECT o.order_id, o.total, c.name, c.city
+
+                  FROM   orders o
+
+                  JOIN   customers c ON o.customer_id = c.customer_id;
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 1
+    languageId: markdown
+    value: >
+      ## Broadcast vs. Redistribute — How Each Works
+
+
+      ### Broadcast Motion — "copy everything everywhere"
+
+
+      The tiny table is **fully duplicated on every segment** before the join
+      runs.
+
+
+      ```
+
+      status_lookup (3 rows total)              orders (1 000 rows total)
+        Seg-0:  {pending, active, closed}         Seg-0:  500 orders
+        Seg-1:  {pending, active, closed}  ←copy  Seg-1:  500 orders
+      ```
+
+
+      After the broadcast, **every segment has the full lookup table**, so the
+      join runs locally on each segment — no row from `orders` ever moves.
+
+
+      **Cost:** 3 rows × 2 segments = 6 row-copies sent over the network.  
+
+      **Rule of thumb:** Use Broadcast when one side is small enough that
+      copying it everywhere is cheaper than moving the other side.
+
+
+      ---
+
+
+      ### What if we Redistributed the small table instead?
+
+
+      `status_lookup` is `DISTRIBUTED BY (status)`. There are 3 distinct values
+      and 2 segments, so one segment holds 2 statuses and the other holds 1:
+
+
+      ```
+
+      status_lookup BEFORE (as stored):
+        Seg-0:  {pending, active}     ← hash('pending')%2=0, hash('active')%2=0
+        Seg-1:  {closed}              ← hash('closed')%2=1
+      ```
+
+
+      If we Redistributed `orders` by `status` to match:
+
+
+      ```
+
+      DURING Redistribute (orders rows move):
+        Every order with status='pending' or status='active' → Seg-0
+        Every order with status='closed'                     → Seg-1
+
+      AFTER:
+        Seg-0: ~950 orders  +  {pending, active}   ← massively unbalanced!
+        Seg-1: ~50  orders  +  {closed}
+      ```
+
+
+      **Two problems:**
+
+      1. **More network traffic** — ~1 000 `orders` rows move instead of 3
+      `status_lookup` rows.
+
+      2. **Inherited skew** — because `status` has low cardinality, almost all
+      `orders` end up on Seg-0. The join becomes a single-segment bottleneck,
+      defeating the whole purpose of a distributed database.
+
+
+      This is exactly the `orders_skewed` scenario demonstrated later in the
+      notebook — and why a low-cardinality column is a bad distribution key.
+
+
+      ---
+
+
+      ### Redistribute Motion — "send each row to exactly one segment"
+
+
+      Neither table is tiny, but `orders` is on the wrong key (`order_id`) for a
+      join on `customer_id`.  
+
+      The planner **hashes every row of `orders` by the join key**
+      (`customer_id`) and sends it to whichever segment owns that hash bucket.
+
+
+      ```
+
+      BEFORE redistribution:
+        Seg-0 owns orders where hash(order_id) % 2 = 0
+        Seg-1 owns orders where hash(order_id) % 2 = 1
+
+        customers is already DISTRIBUTED BY customer_id:
+        Seg-0 already has customers where hash(customer_id) % 2 = 0
+        Seg-1 already has customers where hash(customer_id) % 2 = 1
+
+      DURING Redistribute Motion (orders rows move):
+        Order row (order_id=7, customer_id=42) → hash(42) % 2 = 0 → goes to Seg-0
+        Order row (order_id=9, customer_id=17) → hash(17) % 2 = 1 → goes to Seg-1
+        Order row (order_id=3, customer_id=42) → hash(42) % 2 = 0 → goes to Seg-0
+
+      AFTER redistribution:
+        Seg-0: all orders with customer_id hashing to 0  +  all customers hashing to 0
+        Seg-1: all orders with customer_id hashing to 1  +  all customers hashing to 1
+
+      → join now runs locally on each segment, no further movement needed
+
+      ```
+
+
+      **Cost:** all 1 000 `orders` rows move exactly once, each to exactly one
+      target segment.  
+
+      Every segment sends rows AND receives rows — it is a full all-to-all
+      shuffle.
+
+
+      ---
+
+
+      ### Why not just always Broadcast?
+
+
+      | | Broadcast | Redistribute |
+
+      |--|-----------|-------------|
+
+      | Network cost | `small_table_rows × num_segments` | `large_table_rows ×
+      1` (each row moves once) |
+
+      | Example (our schema) | 3 rows × 2 segs = **6 copies** ✓ cheap | 1 000
+      rows × 1 = **1 000 moves** |
+
+      | If large table broadcast | 1 000 rows × 2 segs = **2 000 copies** ✗ |
+      still 1 000 moves ✓ |
+
+
+      **Broadcast wins** when the table being copied is tiny.  
+
+      **Redistribute wins** when both sides are large — you only move one side,
+      and each row travels to exactly one destination.
+    metadata: {}
+  - kind: 1
+    languageId: markdown
+    value: >-
+      ## Join Algorithms
+
+
+      Inside each plan slice (after motions have placed matching rows on the
+      same segment), Greenplum uses standard PostgreSQL join algorithms:
+
+
+      | Algorithm | When chosen | Key sign in EXPLAIN |
+
+      |-----------|-------------|---------------------|
+
+      | **Hash Join** | Default for equi-joins on large tables. Builds a hash
+      table from the smaller side, probes with the larger side. | `Hash Join` +
+      `Hash` node on inner |
+
+      | **Nested Loop** | When the outer side is tiny (1–few rows). For each
+      outer row, scans the full inner table. | `Nested Loop` |
+
+      | **Merge Join** | Both sides already sorted on the join key (rare,
+      usually avoided). | `Merge Join` |
+
+
+      GPORCA almost always picks Hash Join. Nested Loop and Merge Join require
+      either `SET optimizer=off` (legacy planner) or very special data patterns.
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: |-
+      -- JOIN TYPE 1: Hash Join (GPORCA default)
+      -- Large co-located tables → GPORCA always picks Hash Join.
+      -- How it works: build a hash table on order_items (inner side),
+      --               then probe it for each row from orders (outer side).
+      -- Look for: "Hash Join" with a "Hash" child node on the inner side.
+      EXPLAIN
+      SELECT o.order_id, o.total, SUM(oi.unit_price * oi.qty) AS line_total
+      FROM   orders o
+      JOIN   order_items oi ON o.order_id = oi.order_id
+      GROUP BY o.order_id, o.total
+      ORDER BY o.order_id;
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 644
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+                - "8"
+                - "9"
+                - "10"
+                - "11"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: >-
+                  -- JOIN TYPE 1: Hash Join (GPORCA default)
+
+                  -- Large co-located tables → GPORCA always picks Hash Join.
+
+                  -- How it works: build a hash table on order_items (inner
+                  side),
+
+                  --               then probe it for each row from orders (outer
+                  side).
+
+                  -- Look for: "Hash Join" with a "Hash" child node on the inner
+                  side.
+
+                  EXPLAIN
+
+                  SELECT o.order_id, o.total, SUM(oi.unit_price * oi.qty) AS
+                  line_total
+
+                  FROM   orders o
+
+                  JOIN   order_items oi ON o.order_id = oi.order_id
+
+                  GROUP BY o.order_id, o.total
+
+                  ORDER BY o.order_id;
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: "-- JOIN TYPE 2: Nested Loop (forced via legacy planner)\r
+
+      -- Use case: outer side returns very few rows (here order_id = 500 → 1
+      row).\r
+
+      -- For each outer row, the inner table is scanned entirely.\r
+
+      -- We disable Hash Join and Merge Join to let the planner fall back to
+      Nested Loop.\r
+
+      -- Look for: \"Nested Loop\" with sequential inner scan.\r
+
+      SET optimizer = off;\r
+
+      SET enable_hashjoin  = off;\r
+
+      SET enable_mergejoin = off;\r\n"
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: "EXPLAIN\r
+
+      SELECT o.order_id, oi.item_id, oi.qty, oi.unit_price\r
+
+      FROM   orders o\r
+
+      JOIN   order_items oi ON o.order_id = oi.order_id\r
+
+      WHERE  o.order_id = 500;"
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 760
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: "EXPLAIN\r
+
+                  SELECT o.order_id, oi.item_id, oi.qty, oi.unit_price\r
+
+                  FROM   orders o\r
+
+                  JOIN   order_items oi ON o.order_id = oi.order_id\r
+
+                  WHERE  o.order_id = 500;"
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 760
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: "EXPLAIN\r
+
+                  SELECT o.order_id, oi.item_id, oi.qty, oi.unit_price\r
+
+                  FROM   orders o\r
+
+                  JOIN   order_items oi ON o.order_id = oi.order_id\r
+
+                  WHERE  o.order_id = 500;"
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 760
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: "EXPLAIN\r
+
+                  SELECT o.order_id, oi.item_id, oi.qty, oi.unit_price\r
+
+                  FROM   orders o\r
+
+                  JOIN   order_items oi ON o.order_id = oi.order_id\r
+
+                  WHERE  o.order_id = 500;"
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: |-
+      
+
+      RESET enable_hashjoin;
+      RESET enable_mergejoin;
+      SET optimizer = on;
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 36
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns: []
+                sql: RESET enable_mergejoin;
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 36
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns: []
+                sql: SET optimizer = on;
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 229
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns: []
+                sql: RESET enable_hashjoin;
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 36
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns: []
+                sql: RESET enable_mergejoin;
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 36
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns: []
+                sql: SET optimizer = on;
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 1
+    languageId: markdown
+    value: >-
+      ## Data Skew — Problem, Detection & Fix
+
+
+      **Data skew** happens when one segment holds far more rows than the others
+      because the distribution key has too few distinct values.
+
+
+      ### The scenario
+
+      `orders_skewed` is `DISTRIBUTED BY (status)` — only 3 distinct values.  
+
+      We inserted 10 000 rows with **~90% `'active'`** status.  
+
+      Since `hash('active') % 2` always maps to the same segment, ~9 333 rows
+      pile onto one segment.
+
+
+      ### Why it's bad
+
+      - One segment does all the work; the other is nearly idle
+
+      - The planner, **without fresh statistics**, doesn't know about the
+      imbalance → bad row estimates → may pick the wrong motion or join strategy
+
+
+      ### The two-step fix
+
+      | Step | What it does |
+
+      |------|--------------|
+
+      | **`ANALYZE`** | Updates planner statistics so it knows the real row
+      counts and column distribution. Fixes bad estimates. Does **not** move
+      data. |
+
+      | **`ALTER TABLE … SET DISTRIBUTED BY`** | Physically redistributes all
+      rows using a new key. The actual fix for skew. |
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: >-
+      -- SKEW STEP 1: Verify the skew
+
+      -- Balanced table: ~2 500 rows per segment
+
+      -- Skewed table:   one segment holds ~9 333 rows (90% is 'active' on one
+      segment)
+
+      SELECT 'orders (balanced)' AS table_name,
+             gp_segment_id        AS segment,
+             COUNT(*)              AS row_count
+      FROM   orders
+
+      GROUP BY gp_segment_id
+
+      UNION ALL
+
+      SELECT 'orders_skewed', gp_segment_id, COUNT(*)
+
+      FROM   orders_skewed
+
+      GROUP BY gp_segment_id
+
+      ORDER BY table_name, segment;
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: |-
+      -- SKEW STEP 2: EXPLAIN before ANALYZE
+      -- orders_skewed has NO statistics yet (we skipped ANALYZE intentionally).
+      -- Watch the "rows=" estimate — the planner guesses wildly because it
+      -- has no idea that 90% of rows are 'active'.
+      -- Compare the estimated rows vs the actual ~9 333 for status='active'.
+      EXPLAIN
+      SELECT os.order_id, os.total, c.name
+      FROM   orders_skewed os
+      JOIN   customers c ON os.customer_id = c.customer_id
+      WHERE  os.status = 'active';
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: |-
+      -- SKEW STEP 3: Run ANALYZE
+      -- Collects real column statistics: distinct values, most-common values,
+      -- histogram of distribution. After this the planner knows:
+      --   status has 3 values, 'active' accounts for ~90% of rows → ~9 333 rows
+      ANALYZE orders_skewed;
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 228
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+            focusedCell:
+              colId: "0"
+              rowIndex: 0
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 0
+                  endRow:
+                    rowIndex: 0
+                  colIds:
+                    - "0"
+                  startColId: "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns: []
+                sql: >-
+                  -- SKEW STEP 3: Run ANALYZE
+
+                  -- Collects real column statistics: distinct values,
+                  most-common values,
+
+                  -- histogram of distribution. After this the planner knows:
+
+                  --   status has 3 values, 'active' accounts for ~90% of rows →
+                  ~9 333 rows
+
+                  ANALYZE orders_skewed;
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: |-
+      -- SKEW STEP 4: EXPLAIN after ANALYZE — same query
+      -- The "rows=" estimate on orders_skewed is now accurate (~9 333).
+      -- Because the planner now knows customers (2 000 rows) is much smaller
+      -- than the filtered orders_skewed (~9 333), it may switch from
+      -- Redistribute on orders_skewed → Broadcast on customers.
+      -- Compare this plan to the one in the cell above.
+      EXPLAIN
+      SELECT os.order_id, os.total, c.name
+      FROM   orders_skewed os
+      JOIN   customers c ON os.customer_id = c.customer_id
+      WHERE  os.status = 'active';
+    outputs: []
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: >-
+      -- SKEW STEP 5: Physically fix the skew
+
+      -- ANALYZE fixed the planner's *knowledge* of the skew.
+
+      -- To fix the actual data imbalance, redistribute using a high-cardinality
+      key.
+
+      -- REORGANIZE=TRUE forces a full rewrite so rows move to their new
+      segments.
+
+      ALTER TABLE orders_skewed SET WITH (REORGANIZE=TRUE) DISTRIBUTED BY
+      (order_id);
+
+
+      -- Verify: both segments should now hold ~5 000 rows each
+
+      SELECT gp_segment_id AS segment, COUNT(*) AS row_count
+
+      FROM   orders_skewed
+
+      GROUP BY gp_segment_id
+
+      ORDER BY gp_segment_id;
+    outputs: []
+    metadata: {}
+  - kind: 1
+    languageId: markdown
+    value: >
+      ### What Does ANALYZE Actually Collect?
+
+
+      When you run `ANALYZE orders_skewed`, the coordinator tells each segment
+      to sample rows from its local copy of the table. The collected statistics
+      are stored in the **`pg_statistic`** catalog (readable via the `pg_stats`
+      view).
+
+
+      Here is exactly what gets recorded for **each column**:
+
+
+      | Statistic | Stored in `pg_stats` as | What it means |
+
+      |-----------|------------------------|---------------|
+
+      | **Null fraction** | `null_frac` | Fraction of rows where this column is
+      NULL. If 0.05, then 5% of rows have NULL. |
+
+      | **Average width** | `avg_width` | Average size of the column value in
+      bytes. Helps the planner estimate memory and I/O cost. |
+
+      | **N distinct** | `n_distinct` | Number of distinct values. If positive
+      (e.g. `3`), it's the actual count. If negative (e.g. `-0.5`), it means
+      "50% of rows are distinct" — used for large tables where the exact count
+      would change as the table grows. |
+
+      | **Most common values (MCV)** | `most_common_vals` | An array of the most
+      frequently occurring values, e.g. `{active, pending, closed}`. |
+
+      | **Most common frequencies** | `most_common_freqs` | Parallel array of
+      their frequencies, e.g. `{0.90, 0.07, 0.03}` — meaning `'active'` appears
+      in 90% of rows. |
+
+      | **Histogram bounds** | `histogram_bounds` | For values NOT in the MCV
+      list, a set of bucket boundaries that describe how the remaining values
+      are distributed. Used for range queries like `WHERE total > 100`. |
+
+      | **Correlation** | `correlation` | How closely the physical row order
+      matches the logical ordering of the column. A value near ±1.0 means the
+      table is nearly sorted on that column → the planner knows an Index Scan
+      will read sequential pages rather than random ones, making it cheaper. |
+
+
+      ### How the planner uses these
+
+
+      **Before ANALYZE** (no stats): The planner falls back to hard-coded
+      defaults — it assumes every table has ~1 000 rows and every filter matches
+      ~10%. This leads to wildly wrong row estimates and bad plan choices (wrong
+      motion type, wrong join algorithm).
+
+
+      **After ANALYZE** (real stats):
+
+
+      ```
+
+      Query:  WHERE status = 'active'
+
+
+      Planner lookup:
+        n_distinct = 3
+        most_common_vals  = {active, pending, closed}
+        most_common_freqs = {0.90,   0.07,    0.03}
+        → estimated rows = 10 000 × 0.90 = 9 000  ✓ close to actual ~9 333
+      ```
+
+
+      For range filters (`WHERE total > 100`), the planner interpolates between
+      `histogram_bounds` to estimate selectivity.
+
+
+      ### Inspecting the statistics yourself
+
+
+      You can query `pg_stats` directly to see what ANALYZE stored:
+
+
+      ```sql
+
+      SELECT attname, null_frac, avg_width, n_distinct,
+             most_common_vals, most_common_freqs
+      FROM   pg_stats
+
+      WHERE  tablename = 'orders_skewed'
+
+      ORDER BY attname;
+
+      ```
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: "SELECT attname, null_frac, avg_width, n_distinct,\r
+
+      \       most_common_vals, most_common_freqs, *\r
+
+      FROM   pg_stats\r
+
+      WHERE  tablename = 'orders_skewed'\r
+
+      ORDER BY attname;"
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 2
+                    rowPinned: null
+                  endRow:
+                    rowIndex: 2
+                    rowPinned: null
+                  colIds:
+                    - "2"
+                  startColId: "2"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 149
+                - colId: "1"
+                  width: 150
+                - colId: "2"
+                  width: 160
+                - colId: "3"
+                  width: 156
+                - colId: "4"
+                  width: 348
+                - colId: "5"
+                  width: 348
+            columnOrder:
+              orderedColIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+            focusedCell:
+              colId: "2"
+              rowIndex: 2
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 2
+                    rowPinned: null
+                  endRow:
+                    rowIndex: 2
+                    rowPinned: null
+                  colIds:
+                    - "2"
+                  startColId: "2"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: 4
+                columns:
+                  - name: attname
+                    baseType: string
+                  - name: null_frac
+                    baseType: number
+                  - name: avg_width
+                    baseType: number
+                  - name: n_distinct
+                    baseType: number
+                  - name: most_common_vals
+                    baseType: string
+                  - name: most_common_freqs
+                    baseType: string
+                    array: true
+                sql: "SELECT attname, null_frac, avg_width, n_distinct,\r
+
+                  \       most_common_vals, most_common_freqs\r
+
+                  FROM   pg_stats\r
+
+                  WHERE  tablename = 'orders_skewed'\r
+
+                  ORDER BY attname;"
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            cellSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 1
+                    rowPinned: null
+                  endRow:
+                    rowIndex: 3
+                    rowPinned: null
+                  colIds:
+                    - "4"
+                    - "5"
+                    - "6"
+                    - "7"
+                    - "8"
+                    - "9"
+                    - "10"
+                    - "11"
+                    - "12"
+                    - "13"
+                    - "14"
+                    - "15"
+                    - "16"
+                  startColId: "4"
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 149
+                - colId: "1"
+                  width: 150
+                - colId: "2"
+                  width: 160
+                - colId: "3"
+                  width: 156
+                - colId: "4"
+                  width: 348
+                - colId: "5"
+                  width: 348
+                - colId: "6"
+                  width: 200
+                - colId: "7"
+                  width: 200
+                - colId: "8"
+                  width: 200
+                - colId: "9"
+                  width: 200
+                - colId: "10"
+                  width: 200
+                - colId: "11"
+                  width: 200
+                - colId: "12"
+                  width: 200
+                - colId: "13"
+                  width: 200
+                - colId: "14"
+                  width: 200
+                - colId: "15"
+                  width: 200
+                - colId: "16"
+                  width: 200
+                - colId: "17"
+                  width: 200
+                - colId: "18"
+                  width: 200
+                - colId: "19"
+                  width: 200
+            columnOrder:
+              orderedColIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+                - "8"
+                - "9"
+                - "10"
+                - "11"
+                - "12"
+                - "13"
+                - "14"
+                - "15"
+                - "16"
+                - "17"
+                - "18"
+                - "19"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+            focusedCell:
+              colId: "4"
+              rowIndex: 1
+              rowPinned: null
+            rangeSelection:
+              cellRanges:
+                - startRow:
+                    rowIndex: 1
+                    rowPinned: null
+                  endRow:
+                    rowIndex: 3
+                    rowPinned: null
+                  colIds:
+                    - "4"
+                    - "5"
+                    - "6"
+                    - "7"
+                    - "8"
+                    - "9"
+                    - "10"
+                    - "11"
+                    - "12"
+                    - "13"
+                    - "14"
+                    - "15"
+                    - "16"
+                  startColId: "4"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: 4
+                columns:
+                  - name: attname
+                    baseType: string
+                  - name: null_frac
+                    baseType: number
+                  - name: avg_width
+                    baseType: number
+                  - name: n_distinct
+                    baseType: number
+                  - name: most_common_vals
+                    baseType: string
+                  - name: most_common_freqs
+                    baseType: string
+                    array: true
+                  - name: schemaname
+                    baseType: string
+                  - name: tablename
+                    baseType: string
+                  - name: attname
+                    baseType: string
+                  - name: inherited
+                    baseType: boolean
+                  - name: null_frac
+                    baseType: number
+                  - name: avg_width
+                    baseType: number
+                  - name: n_distinct
+                    baseType: number
+                  - name: most_common_vals
+                    baseType: string
+                  - name: most_common_freqs
+                    baseType: string
+                    array: true
+                  - name: histogram_bounds
+                    baseType: string
+                  - name: correlation
+                    baseType: number
+                  - name: most_common_elems
+                    baseType: string
+                  - name: most_common_elem_freqs
+                    baseType: string
+                    array: true
+                  - name: elem_count_histogram
+                    baseType: string
+                    array: true
+                sql: "SELECT attname, null_frac, avg_width, n_distinct,\r
+
+                  \       most_common_vals, most_common_freqs, *\r
+
+                  FROM   pg_stats\r
+
+                  WHERE  tablename = 'orders_skewed'\r
+
+                  ORDER BY attname;"
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 1
+    languageId: markdown
+    value: >
+      ## Partitioning & Partition Pruning
+
+
+      ### What is partitioning?
+
+
+      Partitioning splits a **single logical table** into multiple **physical
+      child tables** based on column values. Each child table stores a subset of
+      the rows (e.g. one month of data).
+
+
+      ```
+                           sales_partitioned  (parent — logical only, stores no rows)
+                           ┌───────┬────────┬────────┬──────────┐
+                           │ Jan   │  Feb   │  Mar   │ default  │  ← child tables
+                           │ 2024  │  2024  │  2024  │ (catch-  │
+                           │       │        │        │   all)   │
+                           └───────┴────────┴────────┴──────────┘
+      ```
+
+
+      ### Why partition?
+
+
+      | Benefit | How |
+
+      |---------|-----|
+
+      | **Partition pruning** | The planner skips entire child tables that can't
+      contain matching rows → reads far less data |
+
+      | **Faster bulk operations** | `DROP` or `TRUNCATE` a single partition
+      instead of `DELETE` millions of rows |
+
+      | **Easier archiving** | Detach old partitions, archive, or move to cold
+      storage |
+
+      | **Per-partition statistics** | Each child has its own `pg_statistic`
+      entries → more accurate estimates |
+
+
+      ### Greenplum syntax (range partitioning)
+
+
+      Greenplum uses the `PARTITION BY RANGE ... EVERY` shorthand to auto-create
+      child tables:
+
+
+      ```sql
+
+      CREATE TABLE sales_partitioned (
+          sale_id    INT,
+          sale_date  DATE,
+          amount     NUMERIC(10,2)
+      )
+
+      DISTRIBUTED BY (sale_id)
+
+      PARTITION BY RANGE (sale_date)
+
+      (
+          START ('2024-01-01') INCLUSIVE
+          END   ('2024-04-01') EXCLUSIVE
+          EVERY (INTERVAL '1 month'),
+          DEFAULT PARTITION other
+      );
+
+      ```
+
+
+      Each row is routed to the correct partition by `sale_date`. Rows outside
+      the defined range land in `DEFAULT PARTITION other`.
+
+
+      ### Partition pruning
+
+
+      When a query has a `WHERE` filter on the partition key, the planner can
+      **eliminate (prune)** partitions that cannot contain matching rows
+      **before scanning any data**.
+
+
+      ```
+
+      Query:   SELECT * FROM sales_partitioned WHERE sale_date = '2024-02-15';
+
+
+      Without pruning: scan ALL 4 partitions → read all the data
+
+      With pruning:    scan ONLY the Feb partition → skip 75% of the data
+
+      ```
+
+
+      In the EXPLAIN output, look for:
+
+      - The number of child tables scanned — pruned partitions are simply absent
+      from the plan.
+
+      - `Partition Selector` node (GPORCA) or only the matching `Append`
+      children (legacy planner).
+
+
+      ### Partitioning + Distribution — two independent axes
+
+
+      In Greenplum, partitioning and distribution are **orthogonal**:
+
+
+      ```
+
+      Distribution (DISTRIBUTED BY):  which SEGMENT a row lives on   (horizontal
+      split)
+
+      Partitioning (PARTITION BY):    which CHILD TABLE a row lives in (vertical
+      split)
+
+      ```
+
+
+      A single row has both: it goes to **one segment** (hash of dist key) AND
+      **one partition** (range of partition key). The planner uses both to
+      minimize work:
+
+      1. **Distribution** → decides if a motion is needed (co-located join,
+      broadcast, redistribute)
+
+      2. **Partitioning** → decides which child tables to scan (partition
+      pruning)
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: |
+      -- Create a range-partitioned table + insert sample data
+      DROP TABLE IF EXISTS sales_part;
+
+      CREATE TABLE sales_part (
+          sale_id    SERIAL,
+          sale_date  DATE       NOT NULL,
+          region     TEXT       NOT NULL,
+          amount     NUMERIC(10,2)
+      )
+      DISTRIBUTED BY (sale_id)
+      PARTITION BY RANGE (sale_date)
+      (
+          START ('2024-01-01'::date) INCLUSIVE
+          END   ('2024-04-01'::date) EXCLUSIVE
+          EVERY (INTERVAL '1 month'),
+          DEFAULT PARTITION other
+      );
+
+      -- Insert rows across all months + one outside the range
+      INSERT INTO sales_part (sale_date, region, amount)
+      SELECT
+          '2024-01-01'::date + (random() * 89)::int,   -- Jan 1 – Mar 31
+          (ARRAY['East','West','North'])[1 + (random()*2)::int],
+          round((random() * 500 + 10)::numeric, 2)
+      FROM generate_series(1, 3000);
+
+      -- One row outside the defined range → lands in default partition
+      INSERT INTO sales_part (sale_date, region, amount)
+      VALUES ('2025-06-15', 'South', 99.99);
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 228
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns: []
+                sql: |-
+                  -- Create a range-partitioned table + insert sample data
+                  DROP TABLE IF EXISTS sales_part;
+                refreshable: true
+          isTransposed: false
+        height: 320
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 36
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: 3000
+                columns: []
+                sql: >-
+                  CREATE TABLE sales_part (
+                      sale_id    SERIAL,
+                      sale_date  DATE       NOT NULL,
+                      region     TEXT       NOT NULL,
+                      amount     NUMERIC(10,2)
+                  )
+
+                  DISTRIBUTED BY (sale_id)
+
+                  PARTITION BY RANGE (sale_date)
+
+                  (
+                      START ('2024-01-01'::date) INCLUSIVE
+                      END   ('2024-04-01'::date) EXCLUSIVE
+                      EVERY (INTERVAL '1 month'),
+                      DEFAULT PARTITION other
+                  );
+
+
+                  -- Insert rows across all months + one outside the range
+
+                  INSERT INTO sales_part (sale_date, region, amount)
+
+                  SELECT
+                      '2024-01-01'::date + (random() * 89)::int,   -- Jan 1 – Mar 31
+                      (ARRAY['East','West','North'])[1 + (random()*2)::int],
+                      round((random() * 500 + 10)::numeric, 2)
+                  FROM generate_series(1, 3000);
+
+
+                  -- One row outside the defined range → lands in default
+                  partition
+
+                  INSERT INTO sales_part (sale_date, region, amount)
+
+                  VALUES ('2025-06-15', 'South', 99.99);
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: |
+      -- View the partition structure from Greenplum's catalog
+      SELECT partitiontablename  AS child_table,
+             partitionrangestart AS range_start,
+             partitionrangeend   AS range_end,
+             partitionisdefault  AS is_default
+      FROM   pg_partitions
+      WHERE  tablename = 'sales_part'
+      ORDER BY partitionrangestart;
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 213
+                - colId: "1"
+                  width: 182
+                - colId: "2"
+                  width: 182
+                - colId: "3"
+                  width: 156
+            columnOrder:
+              orderedColIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: 4
+                columns:
+                  - name: child_table
+                    baseType: string
+                  - name: range_start
+                    baseType: string
+                  - name: range_end
+                    baseType: string
+                  - name: is_default
+                    baseType: boolean
+                sql: |-
+                  -- View the partition structure from Greenplum's catalog
+                  SELECT partitiontablename  AS child_table,
+                         partitionrangestart AS range_start,
+                         partitionrangeend   AS range_end,
+                         partitionisdefault  AS is_default
+                  FROM   pg_partitions
+                  WHERE  tablename = 'sales_part'
+                  ORDER BY partitionrangestart;
+                refreshable: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: >
+      -- PARTITION PRUNING: filter on the partition key → only the matching
+      child is scanned
+
+      -- This query targets February only. The planner should skip Jan, Mar, and
+      default.
+
+      -- Look for: only ONE child table in the plan (the Feb partition).
+
+      EXPLAIN ANALYZE
+
+      SELECT sale_id, sale_date, region, amount
+
+      FROM   sales_part
+
+      WHERE  sale_date BETWEEN '2024-02-01' AND '2024-02-29';
+    outputs:
+      - grid:
+          state:
+            version: 34.3.1
+            sideBar:
+              visible: true
+              position: right
+              openToolPanel: null
+              toolPanels:
+                columns:
+                  expandedGroupIds: []
+            columnSizing:
+              columnSizingModel:
+                - colId: "0"
+                  width: 1075
+            columnOrder:
+              orderedColIds:
+                - "0"
+            rowGroupExpansion:
+              expandedRowGroupIds: []
+              collapsedRowGroupIds:
+                - "0"
+                - "1"
+                - "2"
+                - "3"
+                - "4"
+                - "5"
+                - "6"
+                - "7"
+                - "8"
+                - "9"
+                - "10"
+                - "11"
+                - "12"
+          data:
+            duration: 0
+            recordsets:
+              - rows: []
+                rowsAffected: null
+                columns:
+                  - name: QUERY PLAN
+                    baseType: string
+                sql: >-
+                  -- PARTITION PRUNING: filter on the partition key → only the
+                  matching child is scanned
+
+                  -- This query targets February only. The planner should skip
+                  Jan, Mar, and default.
+
+                  -- Look for: only ONE child table in the plan (the Feb
+                  partition).
+
+                  EXPLAIN ANALYZE
+
+                  SELECT sale_id, sale_date, region, amount
+
+                  FROM   sales_part
+
+                  WHERE  sale_date BETWEEN '2024-02-01' AND '2024-02-29';
+                refreshable: true
+                table: sales_part
+                schema: public
+                editable:
+                  insert: true
+                  update: true
+                  delete: true
+          isTransposed: false
+        height: 320
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: >
+      -- NO PRUNING: filter on a non-partition column → ALL partitions must be
+      scanned
+
+      -- 'region' is not the partition key, so the planner cannot eliminate any
+      child table.
+
+      -- Compare the number of child scans in this plan vs the pruned plan
+      above.
+
+      EXPLAIN ANALYZE
+
+      SELECT sale_id, sale_date, region, amount
+
+      FROM   sales_part
+
+      WHERE  region = 'East';
+    metadata: {}
+  - kind: 2
+    languageId: sql
+    value: >
+      -- Row count per month — verify data landed in the correct partitions
+
+      -- The default partition catches any rows outside Jan–Mar 2024.
+
+      SELECT CASE
+               WHEN sale_date >= '2024-01-01' AND sale_date < '2024-02-01' THEN 'Jan 2024'
+               WHEN sale_date >= '2024-02-01' AND sale_date < '2024-03-01' THEN 'Feb 2024'
+               WHEN sale_date >= '2024-03-01' AND sale_date < '2024-04-01' THEN 'Mar 2024'
+               ELSE 'default (other)'
+             END             AS partition,
+             COUNT(*)        AS row_count
+      FROM   sales_part
+
+      GROUP BY 1
+
+      ORDER BY 1;
+    metadata: {}
+metadata:
+  conn:
+    id: EjUysFF_YwB_xKirvrBHW
+    name: Greenplum
+  database: gpadmin
+  schema: public
+  saveOutput: true
